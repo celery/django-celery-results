@@ -7,7 +7,7 @@ from celery.exceptions import ChordError
 from celery.result import GroupResult, allow_join_result, result_from_tuple
 from celery.utils.log import get_logger
 from celery.utils.serialization import b64decode, b64encode
-from django.db import connection, router, transaction
+from django.db import connection, connections, router, transaction
 from django.db.models.functions import Now
 from django.db.utils import InterfaceError
 from kombu.exceptions import DecodeError
@@ -242,7 +242,8 @@ class DatabaseBackend(BaseDictBackend):
         results = [r.as_tuple() for r in header_result]
         chord_size = body.get("chord_size", None) or len(results)
         data = json.dumps(results)
-        ChordCounter.objects.create(
+        _create_committed(
+            ChordCounter,
             group_id=header_result.id, sub_tasks=data, count=chord_size
         )
 
@@ -282,6 +283,38 @@ class DatabaseBackend(BaseDictBackend):
                     callback=callback,
                     group_result=deps
                 )
+
+
+def _create_committed(model, **fields):
+    """Create a row that is committed when this function returns.
+
+    Celery publishes the chord header right after ``apply_chord()``, and
+    broker publishes are not part of any database transaction. If the
+    chord is applied inside an open transaction (for example a view with
+    ``ATOMIC_REQUESTS``), a ``ChordCounter`` created on the current
+    connection stays invisible to the workers until that transaction
+    commits, and is lost if it rolls back. Header tasks that finish in
+    the meantime can't find it, and the chord body never runs (#511).
+    """
+    using = router.db_for_write(model)
+    try:
+        # A durable block only succeeds when it will really commit:
+        # outside any transaction, or inside a Django TestCase.
+        with transaction.atomic(using=using, durable=True):
+            return model._default_manager.using(using).create(**fields)
+    except RuntimeError:
+        if not transaction.get_connection(using).in_atomic_block:
+            raise
+    # We're inside the caller's transaction: commit the row on a separate
+    # connection to the same database instead.
+    current = connections[using]
+    separate = connections.create_connection(using)
+    connections[using] = separate
+    try:
+        return model._default_manager.using(using).create(**fields)
+    finally:
+        connections[using] = current
+        separate.close()
 
 
 def trigger_callback(app, callback, group_result):
