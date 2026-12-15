@@ -2,6 +2,7 @@ import datetime
 import json
 import pickle
 import re
+import threading
 from unittest import mock
 
 import celery
@@ -12,6 +13,7 @@ from celery.result import AsyncResult, GroupResult
 from celery.utils.serialization import b64decode
 from celery.worker.request import Request
 from celery.worker.strategy import hybrid_to_proto2
+from django.db import connections, transaction
 from django.test import TransactionTestCase
 
 from django_celery_results.backends.database import DatabaseBackend
@@ -1047,3 +1049,95 @@ class ChordPartReturnTestCase(TransactionTestCase):
                 ChordCounter.objects.get(group_id=gid)
 
             request.chord.delay.assert_called_once()
+
+
+class ChordInTransactionTestCase(TransactionTestCase):
+    """A chord applied inside a transaction (#511).
+
+    Celery publishes the header right after ``apply_chord()``, so workers
+    can finish header tasks before the caller's transaction commits.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.app.conf.result_serializer = 'json'
+        self.app.conf.result_backend = (
+            'django_celery_results.backends:DatabaseBackend')
+        self.app.conf.result_extended = True
+        self.b = DatabaseBackend(app=self.app)
+
+    def _apply_chord(self, size=2):
+        gid = uuid()
+        subtasks = [AsyncResult(uuid()) for _ in range(size)]
+        self.b.apply_chord(GroupResult(id=gid, results=subtasks), self.add.s())
+        return gid, subtasks
+
+    def _in_worker_thread(self, fun):
+        """Run ``fun`` like a worker would: on its own DB connection."""
+        outcome = {}
+
+        def target():
+            try:
+                outcome['value'] = fun()
+            except BaseException as exc:  # pragma: no cover
+                outcome['error'] = exc
+            finally:
+                connections.close_all()
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join(timeout=30)
+        if 'error' in outcome:  # pragma: no cover
+            raise outcome['error']
+        return outcome.get('value')
+
+    def _part_request(self, gid):
+        request = mock.MagicMock()
+        request.group = gid
+        request.task = 'my_task'
+        request.args = []
+        request.kwargs = {}
+        request.argsrepr = '()'
+        request.kwargsrepr = '{}'
+        request.hostname = 'celery@worker'
+        request.periodic_task_name = None
+        request.ignore_result = False
+        return request
+
+    def test_counter_is_visible_to_workers_before_commit(self):
+        with transaction.atomic():
+            gid, _ = self._apply_chord()
+            count = self._in_worker_thread(
+                lambda: ChordCounter.objects.get(group_id=gid).count)
+        assert count == 2
+
+    def test_chord_completes_when_parts_finish_before_commit(self):
+        request = None
+        with transaction.atomic():
+            gid, subtasks = self._apply_chord()
+            request = self._part_request(gid)
+
+            def finish_parts():
+                for result in subtasks:
+                    request.id = result.id
+                    self.b.mark_as_done(result.id, 42, request=request)
+
+            self._in_worker_thread(finish_parts)
+
+        request.chord.delay.assert_called_once()
+        assert not ChordCounter.objects.filter(group_id=gid).exists()
+
+    def test_counter_survives_rollback(self):
+        # The header tasks are already on the broker, so the counter must
+        # outlive a rollback of the transaction that applied the chord.
+        with pytest.raises(ZeroDivisionError):
+            with transaction.atomic():
+                gid, _ = self._apply_chord()
+                1 / 0
+        assert ChordCounter.objects.get(group_id=gid).count == 2
+
+    def test_no_extra_connection_outside_transaction(self):
+        with mock.patch.object(connections, 'create_connection') as create:
+            gid, _ = self._apply_chord()
+        create.assert_not_called()
+        assert ChordCounter.objects.get(group_id=gid).count == 2
