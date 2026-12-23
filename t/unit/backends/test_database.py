@@ -903,6 +903,62 @@ class test_DatabaseBackend:
 
         request.chord.delay.assert_not_called()
 
+    def test_trigger_callback_immutable_skips_join(self):
+        from django_celery_results.backends.database import trigger_callback
+
+        callback = self.add.si(1, 2)
+        callback.delay = mock.MagicMock()
+
+        group_result = mock.MagicMock()
+        group_result.failed.return_value = False
+
+        trigger_callback(
+            app=self.app, callback=callback, group_result=group_result
+        )
+
+        group_result.join.assert_not_called()
+        group_result.join_native.assert_not_called()
+        callback.delay.assert_called_once_with()
+
+    def test_trigger_callback_immutable_handles_failed_header(self):
+        from django_celery_results.backends.database import trigger_callback
+
+        callback = self.add.si(1, 2)
+        callback.id = uuid()
+        callback.delay = mock.MagicMock()
+
+        failed_result = mock.MagicMock(id=uuid())
+        group_result = mock.MagicMock(id=uuid())
+        group_result.failed.return_value = True
+        group_result._failed_join_report.return_value = iter([failed_result])
+
+        trigger_callback(
+            app=self.app, callback=callback, group_result=group_result
+        )
+
+        group_result.join.assert_not_called()
+        group_result.join_native.assert_not_called()
+        callback.delay.assert_not_called()
+        result_obj = TaskResult.objects.get(task_id=callback.id)
+        assert result_obj.status == states.FAILURE
+
+    def test_trigger_callback_mutable_still_joins(self):
+        from django_celery_results.backends.database import trigger_callback
+
+        callback = self.add.s()
+        callback.delay = mock.MagicMock()
+
+        group_result = mock.MagicMock()
+        group_result.supports_native_join = False
+        group_result.join.return_value = [1, 2]
+
+        trigger_callback(
+            app=self.app, callback=callback, group_result=group_result
+        )
+
+        group_result.join.assert_called_once()
+        callback.delay.assert_called_once_with([1, 2])
+
     def test_groupresult_save_restore(self):
         """Test if we can save and restore a GroupResult"""
         group_id = uuid()

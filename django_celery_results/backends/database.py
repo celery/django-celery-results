@@ -288,6 +288,28 @@ def trigger_callback(app, callback, group_result):
     """Add the callback to the queue or mark the callback as failed
     Implementation borrowed from `celery.app.builtins.unlock_chord`
     """
+    if getattr(callback, "immutable", False) is True:
+        if group_result.failed():
+            failed_task = next(group_result._failed_join_report(), None)
+            if failed_task is not None:
+                reason = f"Dependency {failed_task.id} failed"
+            else:
+                reason = "Chord dependency failed"
+            logger.error("Chord %r failed: %s", group_result.id, reason)
+            try:
+                raise ChordError(reason)
+            except ChordError as exc:
+                app.backend.chord_error_from_stack(callback, exc)
+            return
+        try:
+            callback.delay()
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception("Chord %r raised: %r", group_result.id, exc)
+            app.backend.chord_error_from_stack(
+                callback, exc=ChordError(f"Callback error: {exc!r}")
+            )
+        return
+
     if group_result.supports_native_join:
         j = group_result.join_native
     else:
